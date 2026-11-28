@@ -2,7 +2,9 @@
  * The one function through which the page makes every call to the server
  * (performance design P5, contract C1):
  *
- *   - it gives up on a request after 10 seconds;
+ *   - it gives up on a request after 10 seconds, counted from when it is
+ *     sent until its answer's body has arrived whole: an answer whose body
+ *     stalls is given up on like one that never came;
  *   - for reads, it tries again after 1 second, and once more after 3 seconds;
  *   - each attempt sends a fresh request identifier;
  *   - a 503 or a 429 is worth another try, whether or not its body is a Problem;
@@ -40,7 +42,9 @@ export interface ReadOptions {
   heldVersion?: string;
   /**
    * Request headers of the call's own, sent with every attempt. They cannot
-   * replace the ones this function sets.
+   * replace the ones this function sets, `Accept`, `X-Request-Id` and
+   * `If-None-Match`, whatever the letter case they are written in: a header
+   * of one of those names is left out.
    */
   headers?: Readonly<Record<string, string>>;
 }
@@ -71,20 +75,66 @@ function isProblem(response: Response): boolean {
   );
 }
 
-async function problemCode(response: Response): Promise<string | undefined> {
-  if (!isProblem(response)) {
+/**
+ * The answer's body as text, or nothing if it did not arrive whole: the
+ * connection failed while it was being read, or the attempt's 10 seconds
+ * passed first. Reading is given up at that moment whatever the body is
+ * doing: a body that stalls after the headers came would otherwise be
+ * waited for without end, and the page would show "loading" for good.
+ */
+async function bodyText(
+  response: Response,
+  gaveUp: Promise<never>,
+): Promise<string | undefined> {
+  try {
+    return await Promise.race([response.text(), gaveUp]);
+  } catch {
+    // Nothing more is wanted of this answer; the browser may let go of it.
+    void response.body?.cancel().catch(() => undefined);
+    return undefined;
+  }
+}
+
+/** The code of a Problem whose body arrived and can be read; otherwise nothing. */
+function problemCode(text: string | undefined): string | undefined {
+  if (text === undefined) {
+    // A Problem whose body cannot be read is still a failure; it just has no code.
     return undefined;
   }
   try {
-    const body: unknown = await response.json();
+    const body: unknown = JSON.parse(text);
     if (typeof body === "object" && body !== null && "code" in body) {
       const code = (body as { code: unknown }).code;
       return typeof code === "string" ? code : undefined;
     }
   } catch {
-    // A Problem whose body cannot be read is still a failure; it just has no code.
+    // As above.
   }
   return undefined;
+}
+
+/** The headers only this function sets, in lower case. */
+const HEADERS_OF_EVERY_CALL: ReadonlySet<string> = new Set([
+  "accept",
+  REQUEST_ID_HEADER.toLowerCase(),
+  VERSION_HELD_HEADER.toLowerCase(),
+]);
+
+/**
+ * A call's own headers without any that this function sets. A header's name
+ * means the same in any letter case, so `accept` beside `Accept` would not
+ * be a second header: the browser would send the two values as one.
+ * `If-None-Match` is left out even when no version is held: only a caller
+ * that holds a version may be answered "unchanged".
+ */
+function ownHeaders(
+  headers: Readonly<Record<string, string>> = {},
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(headers).filter(
+      ([name]) => !HEADERS_OF_EVERY_CALL.has(name.toLowerCase()),
+    ),
+  );
 }
 
 async function attempt<T>(
@@ -93,16 +143,40 @@ async function attempt<T>(
   environment: CallEnvironment,
   options: ReadOptions,
 ): Promise<Attempt<T>> {
+  const abort = new AbortController();
+  // The 10 seconds cover the whole attempt: the wait for the answer and the
+  // reading of its body. The timer is stopped only when the attempt ends.
+  const timer = setTimeout(() => abort.abort(), REQUEST_LIMIT_MS);
+  const gaveUp = new Promise<never>((_resolve, reject) => {
+    abort.signal.addEventListener("abort", () =>
+      reject(new Error("The attempt's time is up")),
+    );
+  });
+  // Nobody may be listening when the time is up; that is not an error.
+  gaveUp.catch(() => undefined);
+  try {
+    return await timedAttempt(path, parse, environment, options, abort, gaveUp);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function timedAttempt<T>(
+  path: string,
+  parse: (body: unknown) => T | undefined,
+  environment: CallEnvironment,
+  options: ReadOptions,
+  abort: AbortController,
+  gaveUp: Promise<never>,
+): Promise<Attempt<T>> {
   const heldVersion = options.heldVersion;
   const sentId = environment.newRequestId();
-  const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), REQUEST_LIMIT_MS);
   let response: Response;
   try {
     response = await environment.fetch(path, {
       method: "GET",
       headers: {
-        ...options.headers,
+        ...ownHeaders(options.headers),
         Accept: "application/json",
         [REQUEST_ID_HEADER]: sentId,
         ...(heldVersion === undefined
@@ -116,8 +190,6 @@ async function attempt<T>(
   } catch {
     // No answer: the network failed, or the 10 seconds passed.
     return { next: "retry", requestId: sentId };
-  } finally {
-    clearTimeout(timer);
   }
 
   const requestId = response.headers.get(REQUEST_ID_HEADER) ?? sentId;
@@ -134,7 +206,12 @@ async function attempt<T>(
     return { next: "done", result: { kind: "unchanged", requestId } };
   }
   if (!response.ok) {
-    const code = await problemCode(response);
+    // The server has answered, and its answer is a failure whatever its
+    // body says: final, never tried again. The body is waited for no longer
+    // than the attempt's time; without it the failure has no code.
+    const code = isProblem(response)
+      ? problemCode(await bodyText(response, gaveUp))
+      : undefined;
     return {
       next: "done",
       result: {
@@ -145,10 +222,20 @@ async function attempt<T>(
     };
   }
 
+  const text = await bodyText(response, gaveUp);
+  if (text === undefined) {
+    // The answer began and did not arrive whole: the body stalled past the
+    // 10 seconds, or the connection failed while it was read. For a read
+    // that is the same as no answer, and worth another try. (Only reads
+    // come through here; a call that changes something is never tried
+    // again by this function.)
+    return { next: "retry", requestId };
+  }
   let data: T | undefined;
   try {
-    data = parse(await response.json());
+    data = parse(JSON.parse(text));
   } catch {
+    // The body arrived whole and is not what was asked for: final.
     data = undefined;
   }
   if (data === undefined) {

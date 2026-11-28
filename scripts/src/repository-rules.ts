@@ -305,3 +305,304 @@ export function findSampleStepProblems(
   }
   return [];
 }
+
+// --- No trace of an end-to-end test ---------------------------------------
+
+/** The end-to-end tests' configuration. */
+export const E2E_CONFIGURATION_FILE = "e2e/playwright.config.ts";
+
+/** Code without its comments, so that a comment about a setting is not read as the setting. */
+function withoutComments(code: string): string {
+  return code
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/(^|[^:"'`])\/\/.*$/gm, "$1");
+}
+
+/**
+ * The end-to-end tests must keep no trace. A trace records every request
+ * with its headers; the access cookie's value is the environment's access
+ * password; and the pipeline uploads the report of a failed run from a
+ * public repository. Until 2026-11-28 that put the test environment's
+ * password into a file anyone signed in to GitHub could download.
+ *
+ * So: the configuration sets `trace` and sets it to "off", and nothing under
+ * `e2e/` sets it to anything else or starts a trace itself.
+ */
+export function findTracing(files: readonly RepositoryFile[]): Finding[] {
+  const findings: Finding[] = [];
+  const configuration = files.find(
+    (file) => file.path === E2E_CONFIGURATION_FILE,
+  );
+  if (configuration === undefined) {
+    return [
+      {
+        rule: "no-trace",
+        path: E2E_CONFIGURATION_FILE,
+        detail: "the end-to-end tests' configuration is missing",
+      },
+    ];
+  }
+  for (const file of files.filter(
+    (candidate) =>
+      candidate.path.startsWith("e2e/") && /\.tsx?$/.test(candidate.path),
+  )) {
+    const code = withoutComments(file.content);
+    const settings = [
+      ...code.matchAll(/(?:\btrace|["'`]trace["'`])\s*:\s*([^,\n}]*)/g),
+    ].map((found) => (found[1] ?? "").trim());
+    if (file.path === E2E_CONFIGURATION_FILE && settings.length === 0) {
+      findings.push({
+        rule: "no-trace",
+        path: file.path,
+        detail:
+          'does not set "trace" at all; it must say trace: "off", so that the setting cannot come from anywhere else',
+      });
+    }
+    for (const setting of settings) {
+      if (!/^(["'`])off\1$/.test(setting)) {
+        findings.push({
+          rule: "no-trace",
+          path: file.path,
+          detail: `sets trace to ${setting === "" ? "something other than a plain text" : setting}; it must be "off": a trace holds the access password, and the report of a failed run is uploaded`,
+        });
+      }
+    }
+    if (/\btracing\s*\.\s*(start|startChunk)\s*\(/.test(code)) {
+      findings.push({
+        rule: "no-trace",
+        path: file.path,
+        detail:
+          "starts a trace itself; a trace holds the access password, and the report of a failed run is uploaded",
+      });
+    }
+  }
+  // A trace can also be switched on from outside the configuration: the
+  // command line's "--trace" overrides it. So no script of a package and no
+  // workflow or action may pass it, except to say "off".
+  for (const file of files.filter(
+    (candidate) =>
+      isNewFile(candidate.path) &&
+      (/(^|\/)package\.json$/.test(candidate.path) ||
+        (candidate.path.startsWith(".github/") &&
+          /\.ya?ml$/.test(candidate.path))),
+  )) {
+    const text = file.path.endsWith(".json")
+      ? packageScripts(file.content)
+      : withoutYamlComments(file.content);
+    for (const found of text.matchAll(
+      /--trace(?![\w-])(?:\s*=\s*|\s+)?(\S*)/g,
+    )) {
+      const value = (found[1] ?? "").replace(/^["']|["',;)]+$/g, "");
+      if (value !== "off") {
+        findings.push({
+          rule: "no-trace",
+          path: file.path,
+          detail: `passes --trace${value === "" ? "" : ` ${value}`} on a command line; the only value allowed is "off": a trace holds the access password`,
+        });
+      }
+    }
+  }
+  return findings;
+}
+
+/** The commands of a package's scripts, one a line; nothing else of the file. */
+function packageScripts(content: string): string {
+  const manifest = JSON.parse(content) as { scripts?: Record<string, unknown> };
+  return Object.values(manifest.scripts ?? {})
+    .filter((command) => typeof command === "string")
+    .join("\n");
+}
+
+/** A workflow or action without its comments (a "#" that starts a line, or follows a space). */
+function withoutYamlComments(text: string): string {
+  return text.replace(/(^|\s)#.*$/gm, "$1");
+}
+
+// --- A report is uploaded only after it was searched ----------------------
+
+/** The folders the end-to-end tests write, which may hold the access password. */
+const REPORT_FOLDERS = ["playwright-report", "test-results"] as const;
+const SEARCH_SCRIPT = "report-secret.ts";
+
+interface WorkflowStep {
+  /** The job the step belongs to; empty in an action, which has one list of steps. */
+  job: string;
+  text: string;
+}
+
+/** The steps of a workflow or an action, in order, read by their indentation. */
+function workflowSteps(content: string): WorkflowStep[] {
+  const steps: WorkflowStep[] = [];
+  let job = "";
+  let indent = -1;
+  let current: WorkflowStep | undefined;
+  for (const line of withoutYamlComments(content).split("\n")) {
+    const jobStart = /^ {2}([\w-]+):\s*$/.exec(line);
+    if (jobStart?.[1] !== undefined) {
+      job = jobStart[1];
+      current = undefined;
+      indent = -1;
+      continue;
+    }
+    const stepStart = /^(\s+)- [\w-]+:/.exec(line);
+    const depth = stepStart?.[1]?.length ?? -1;
+    if (
+      stepStart !== null &&
+      (indent === -1 || depth === indent) &&
+      (depth === 4 || depth === 6)
+    ) {
+      indent = depth;
+      current = { job, text: "" };
+      steps.push(current);
+    } else if (
+      current !== undefined &&
+      line.trim() !== "" &&
+      line.length - line.trimStart().length <= indent
+    ) {
+      // Something that is not part of the step, and not a step: the list ended.
+      current = undefined;
+      indent = -1;
+    }
+    if (current !== undefined) {
+      current.text += `${line}\n`;
+    }
+  }
+  return steps;
+}
+
+/**
+ * What the end-to-end tests write is uploaded only after it was searched
+ * for the access password and found clean (scripts/src/report-secret.ts).
+ * In every workflow and action: a step that uploads `playwright-report` or
+ * `test-results` must run only when a step before it, in the same job,
+ * succeeded; that step must run the search with `--delete` over every
+ * folder the upload names; and it must not be allowed to fail quietly
+ * (`continue-on-error`). Without this, a later edit could move the upload
+ * ahead of the search or drop its condition, and every other check would
+ * still pass.
+ */
+export function findUnsearchedUploads(
+  files: readonly RepositoryFile[],
+): Finding[] {
+  const findings: Finding[] = [];
+  for (const file of files.filter(
+    (candidate) =>
+      candidate.path.startsWith(".github/") && /\.ya?ml$/.test(candidate.path),
+  )) {
+    const steps = workflowSteps(file.content);
+    steps.forEach((step, at) => {
+      if (!/\bupload-artifact\b/.test(step.text)) {
+        return;
+      }
+      const uploaded = REPORT_FOLDERS.filter((folder) =>
+        step.text.includes(folder),
+      );
+      if (uploaded.length === 0) {
+        return;
+      }
+      const problem = (detail: string): void => {
+        findings.push({
+          rule: "report-searched-before-upload",
+          path: file.path,
+          detail: `the step that uploads ${uploaded.join(" and ")} ${detail}`,
+        });
+      };
+      const conditions = [
+        ...step.text.matchAll(/^\s+(?:- )?if:\s*(.+?)\s*$/gm),
+      ];
+      const named = /steps\.([\w-]+)\.outcome\s*==\s*'success'/.exec(
+        conditions.map((found) => found[1]).join(" "),
+      );
+      if (conditions.length !== 1 || named?.[1] === undefined) {
+        problem(
+          `must run only when the search for the access password succeeded: it needs one condition holding "steps.<the search step's id>.outcome == 'success'"`,
+        );
+        return;
+      }
+      if (/\|\|/.test(conditions[0]?.[1] ?? "")) {
+        problem(
+          `has a condition with "||" in it, which could let it run without the search having succeeded`,
+        );
+        return;
+      }
+      const searchAt = steps.findIndex(
+        (other) =>
+          other.job === step.job &&
+          new RegExp(`^\\s+(?:- )?id:\\s*${named[1]}\\s*$`, "m").test(
+            other.text,
+          ),
+      );
+      const search = steps[searchAt];
+      if (search === undefined) {
+        problem(
+          `names the step "${named[1]}" in its condition, and no step of the same job has that id`,
+        );
+        return;
+      }
+      if (searchAt > at) {
+        problem(
+          `comes before the search step "${named[1]}"; it must come after it`,
+        );
+        return;
+      }
+      if (
+        !search.text.includes(SEARCH_SCRIPT) ||
+        !/(^|\s)--delete(\s|$)/m.test(search.text)
+      ) {
+        problem(
+          `depends on the step "${named[1]}", which does not run ${SEARCH_SCRIPT} with --delete`,
+        );
+        return;
+      }
+      const notSearched = uploaded.filter(
+        (folder) => !search.text.includes(folder),
+      );
+      if (notSearched.length > 0) {
+        problem(
+          `uploads ${notSearched.join(" and ")}, which the search step "${named[1]}" does not search`,
+        );
+        return;
+      }
+      if (
+        /^\s+(?:- )?continue-on-error:\s*(?!false\s*$)\S/m.test(search.text)
+      ) {
+        problem(
+          `depends on the search step "${named[1]}", which has "continue-on-error": a search that fails must stop the upload`,
+        );
+      }
+    });
+  }
+  return findings;
+}
+
+// --- Direct requests of the end-to-end tests ------------------------------
+
+/**
+ * A test's own request to the environment goes through `askServer`
+ * (e2e/tests/environment.ts) and never through Playwright's request
+ * functions. When one of Playwright's requests fails on the way, its error
+ * lists every header sent, the access cookie among them, and Playwright
+ * writes that error into the report before a test can catch it.
+ */
+export function findPlaywrightRequests(
+  files: readonly RepositoryFile[],
+): Finding[] {
+  const findings: Finding[] = [];
+  for (const file of files.filter(
+    (candidate) =>
+      candidate.path.startsWith("e2e/") && /\.tsx?$/.test(candidate.path),
+  )) {
+    const found =
+      /\b(request\s*\.\s*(?:get|post|put|patch|delete|head|fetch|newContext|storageState)|route\s*\.\s*fetch)\s*\(/.exec(
+        withoutComments(file.content),
+      );
+    if (found !== null) {
+      findings.push({
+        rule: "direct-requests",
+        path: file.path,
+        detail: `makes a request with Playwright's own ${(found[1] ?? "").replace(/\s+/g, "")}(); a test's own request goes through askServer, so that the access cookie cannot reach a failure's message`,
+      });
+    }
+  }
+  return findings;
+}

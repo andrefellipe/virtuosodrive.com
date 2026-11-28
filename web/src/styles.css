@@ -203,7 +203,32 @@ body {
   background-color: #f2f2f2;
 }
 
-/* --- The status line: always there, even when it says nothing --- */
+/*
+ * The empty place of an action that does not fit the selection (see
+ * ActionBar.tsx). It is laid out exactly as that action's button would be,
+ * at every width, and shows nothing: so the row of actions has the same
+ * five places whatever is selected, and nothing below it moves.
+ */
+.action-room {
+  visibility: hidden;
+  cursor: default;
+}
+
+.action-room-icon {
+  flex: none;
+  width: 40px;
+  height: 40px;
+}
+
+/*
+ * --- The status line: always there, even when it says nothing ---
+ *
+ * It takes the same room whatever it says and whether or not it carries
+ * "Clear", so that the list below it never moves when a selection is made,
+ * changed or cleared. Its text stays on one line; a text too long for the
+ * line (a folder's long name) ends in an ellipsis, and is whole in the
+ * breadcrumb and for assistive technology.
+ */
 
 .status-line {
   display: flex;
@@ -214,9 +239,38 @@ body {
 }
 
 .status-line-text {
+  flex: 0 1 auto;
+  min-width: 0;
   margin: 0;
   color: #555;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.status-line .plain-button {
+  flex: none;
+}
+
+/*
+ * "Folder <name>, 8 items.": when the line is too narrow, the name ends in
+ * an ellipsis and the count is still shown (StatusLine.tsx).
+ */
+.status-line-in-parts {
+  display: flex;
+}
+
+.status-line-cut {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status-line-kept {
+  flex: none;
+  white-space: nowrap;
 }
 
 /* --- The list --- */
@@ -372,12 +426,40 @@ body {
     display: inline-flex;
     align-items: center;
   }
+
+  /*
+   * "Clear" is 44 pixels high here, so the line has that room always, with
+   * or without it: otherwise the list moves when the first row is selected.
+   */
+  .status-line {
+    min-height: max(44px, 2.5rem);
+  }
 }
 
 /* Below 768 pixels: actions two to a line; each row stacks the name over the size. */
 @media (max-width: 767.98px) {
   .action-button {
     flex: 1 1 calc(50% - 0.5rem);
+  }
+
+  /*
+   * Beside "Clear" a line of 320 pixels is too short for the longest of the
+   * page's own texts, so here the text may take two lines, set closer, that
+   * fit inside the line's fixed room; a longer text ends in an ellipsis.
+   */
+  .status-line-text {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-height: 1.25;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  /* A folder's name and its count stay on one line here too. */
+  .status-line-in-parts {
+    display: flex;
+    white-space: nowrap;
   }
 
   .breadcrumb {

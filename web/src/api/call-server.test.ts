@@ -240,6 +240,171 @@ describe("readFromServer", () => {
     expect(calls).toHaveLength(1);
   });
 
+  describe("an answer whose body does not arrive whole", () => {
+    const whole = JSON.stringify(ANSWER);
+    const bytes = (text: string) => new TextEncoder().encode(text);
+
+    /** An answer whose headers come at once and whose body is fed by the test. */
+    function answerWith(
+      feed: (body: ReadableStreamDefaultController<Uint8Array>) => void,
+      status = 200,
+      contentType = "application/json",
+    ): Response {
+      return new Response(new ReadableStream<Uint8Array>({ start: feed }), {
+        status,
+        headers: { "content-type": contentType, "x-request-id": "server-id" },
+      });
+    }
+    /** Headers, the first half of the body, and then nothing, for ever. */
+    const stalled = (status = 200, contentType = "application/json") =>
+      answerWith(
+        (body) => body.enqueue(bytes(whole.slice(0, 10))),
+        status,
+        contentType,
+      );
+
+    it("gives up on a body that never ends when the attempt's 10 seconds are over, and tries the read again", async () => {
+      vi.useFakeTimers();
+      const { environment, calls, pauses } = setUp([
+        stalled(),
+        json(200, ANSWER),
+      ]);
+
+      const pending = readFromServer(PATH, parseSiteStatus, environment);
+      await vi.advanceTimersByTimeAsync(REQUEST_LIMIT_MS - 1);
+      // The headers came long ago; the attempt is still inside its time.
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.init.signal?.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      const result = await pending;
+
+      expect(calls[0]?.init.signal?.aborted).toBe(true);
+      expect(calls).toHaveLength(2);
+      expect(pauses).toEqual([1_000]);
+      expect(result).toMatchObject({ kind: "answered", data: ANSWER });
+    });
+
+    it("counts the 10 seconds from when the request was sent, not from when the headers came", async () => {
+      vi.useFakeTimers();
+      // The headers take 6 seconds; the body then stalls.
+      const { environment, calls } = setUp([json(200, ANSWER)]);
+      const slowHeaders: CallEnvironment = {
+        ...environment,
+        fetch: ((url: string, init: RequestInit = {}) => {
+          if (calls.length > 0) {
+            return environment.fetch(url, init);
+          }
+          calls.push({ url, init });
+          return new Promise<Response>((resolve) =>
+            setTimeout(() => resolve(stalled()), 6_000),
+          );
+        }) as typeof fetch,
+      };
+
+      const pending = readFromServer(PATH, parseSiteStatus, slowHeaders);
+      await vi.advanceTimersByTimeAsync(REQUEST_LIMIT_MS - 1);
+      expect(calls).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect((await pending).kind).toBe("answered");
+      expect(calls).toHaveLength(2);
+    });
+
+    it("after the last try hands the caller a failure, with the last identifier, and not a promise that never settles", async () => {
+      vi.useFakeTimers();
+      const { environment, calls, pauses } = setUp([
+        stalled(),
+        stalled(),
+        stalled(),
+      ]);
+
+      let settled: unknown;
+      void readFromServer(PATH, parseSiteStatus, environment).then((result) => {
+        settled = result;
+      });
+      await vi.advanceTimersByTimeAsync(3 * REQUEST_LIMIT_MS - 1);
+      expect(settled).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(settled).toEqual({ kind: "failed", requestId: "server-id" });
+      expect(calls).toHaveLength(3);
+      expect(pauses).toEqual([1_000, 3_000]);
+      expect(calls.every((call) => call.init.signal?.aborted)).toBe(true);
+    });
+
+    it("takes a body that fails half-way as an attempt that got no answer: tried again, and a failure if every try ends so", async () => {
+      const broken = () =>
+        answerWith((body) => {
+          body.enqueue(bytes(whole.slice(0, 10)));
+          body.error(new TypeError("The connection was closed"));
+        });
+      const recovered = setUp([broken(), json(200, ANSWER)]);
+      const never = setUp([broken(), broken(), broken()]);
+
+      expect(
+        await readFromServer(PATH, parseSiteStatus, recovered.environment),
+      ).toMatchObject({ kind: "answered", data: ANSWER });
+      expect(recovered.calls).toHaveLength(2);
+      expect(
+        await readFromServer(PATH, parseSiteStatus, never.environment),
+      ).toEqual({ kind: "failed", requestId: "server-id" });
+      expect(never.calls).toHaveLength(3);
+    });
+
+    it("takes a slow body that finishes inside the 10 seconds as the answer, with no second try", async () => {
+      vi.useFakeTimers();
+      const slow = answerWith((body) => {
+        body.enqueue(bytes(whole.slice(0, 10)));
+        setTimeout(() => {
+          body.enqueue(bytes(whole.slice(10)));
+          body.close();
+        }, REQUEST_LIMIT_MS - 1);
+      });
+      const { environment, calls } = setUp([slow]);
+
+      const pending = readFromServer(PATH, parseSiteStatus, environment);
+      await vi.advanceTimersByTimeAsync(REQUEST_LIMIT_MS - 1);
+      const result = await pending;
+
+      expect(result).toMatchObject({ kind: "answered", data: ANSWER });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.init.signal?.aborted).toBe(false);
+      // The timer of a finished attempt is stopped: nothing is aborted later.
+      await vi.advanceTimersByTimeAsync(REQUEST_LIMIT_MS);
+      expect(calls[0]?.init.signal?.aborted).toBe(false);
+    });
+
+    it("does not wait without end for the body of a Problem either: the failure is final, reported at 10 seconds, without a code", async () => {
+      vi.useFakeTimers();
+      const { environment, calls } = setUp([
+        stalled(500, "application/problem+json"),
+      ]);
+
+      const pending = readFromServer(PATH, parseSiteStatus, environment);
+      await vi.advanceTimersByTimeAsync(REQUEST_LIMIT_MS);
+
+      expect(await pending).toEqual({ kind: "failed", requestId: "server-id" });
+      // The server answered with a failure: not tried again.
+      expect(calls).toHaveLength(1);
+    });
+
+    it("still reports a whole body that is not JSON as final, without another try", async () => {
+      const { environment, calls } = setUp([
+        answerWith((body) => {
+          body.enqueue(bytes('{"installedAt": "2026'));
+          body.close();
+        }),
+      ]);
+
+      expect(await readFromServer(PATH, parseSiteStatus, environment)).toEqual({
+        kind: "failed",
+        requestId: "server-id",
+      });
+      expect(calls).toHaveLength(1);
+    });
+  });
+
   it("in the browser, really waits 1 second and then 3 before trying again", async () => {
     vi.useFakeTimers();
     const fetchMock = vi

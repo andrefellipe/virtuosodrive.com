@@ -251,12 +251,20 @@ describe("the folder operation through the server", () => {
     const second = await ask(folder, { "if-none-match": version });
     const weak = await ask(folder, { "If-None-Match": `W/${version}` });
 
+    const withGzip = await ask(folder, {
+      "if-none-match": version,
+      "x-accept-gzip": "1",
+    });
+
     expect(version).toBe(makeVersionTag(folder, 1));
-    for (const response of [second, weak]) {
+    // The same Vary as the full answer carries, whoever asks.
+    expect(first.headers?.vary).toBe("X-Accept-Gzip");
+    for (const response of [second, weak, withGzip]) {
       expect(response).toEqual({
         statusCode: 304,
         headers: {
           etag: version,
+          vary: first.headers?.vary,
           "cache-control": "no-store",
           "x-content-type-options": "nosniff",
           "x-request-id": "same-for-every-request",

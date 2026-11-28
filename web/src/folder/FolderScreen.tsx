@@ -68,6 +68,25 @@ function goneText(gone: number): string {
     : `${gone} items you had selected are no longer in this folder.`;
 }
 
+/** What the status line says when a folder has been opened. */
+const openedStart = (name: string): string => `Folder ${name}`;
+function openedText(name: string, items: number): string {
+  return `${openedStart(name)}, ${countOfItems(items)}.`;
+}
+
+/**
+ * How much of the status text is the open folder's name, and may be cut
+ * short when the line is too narrow: "Folder <name>", when the text is the
+ * one a folder's opening leaves; otherwise nothing.
+ */
+function nameLengthIn(status: string, name: string | undefined): number {
+  if (name === undefined) {
+    return 0;
+  }
+  const start = openedStart(name);
+  return status.startsWith(`${start}, `) ? start.length : 0;
+}
+
 /**
  * The folder screen (design W2 to W4): the breadcrumb, the actions, the
  * status line and the list of the folder the address names.
@@ -175,7 +194,7 @@ export function FolderScreen({ read = readFolder }: FolderScreenProps) {
         list: listOf(folder.items),
         folder: { name: folder.name, version: result.version },
         selection: EMPTY_SELECTION,
-        status: `Folder ${folder.name}, ${countOfItems(folder.items.length)}.`,
+        status: openedText(folder.name, folder.items.length),
       });
       listElement.current?.focus();
     },
@@ -344,6 +363,7 @@ export function FolderScreen({ read = readFolder }: FolderScreenProps) {
       />
       <StatusLine
         text={screen.status}
+        cutLength={nameLengthIn(screen.status, screen.folder?.name)}
         canClear={screen.selection.selected.size > 0}
         onClear={() => input({ type: "clear" })}
       />

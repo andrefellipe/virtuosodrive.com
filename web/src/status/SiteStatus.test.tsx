@@ -95,7 +95,9 @@ describe("SiteStatus", () => {
     const button = retryButton();
     expect(button?.tagName).toBe("BUTTON");
     expect(button?.textContent).toBe("Try again");
-    expect(document.activeElement).toBe(button);
+    // The component gives the button the focus in an effect, which runs
+    // after the text is on the page: the test waits for the focus itself.
+    await waitFor(() => expect(document.activeElement).toBe(button));
     expect(screen.getByTestId("site-status-request-id").textContent).toBe(
       "Request identifier: page-3",
     );
@@ -186,8 +188,12 @@ describe("SiteStatus", () => {
 });
 
 describe("App", () => {
+  const browsersFetch = globalThis.fetch;
+
   afterEach(() => {
     cleanup();
+    // Each test puts back what it replaces.
+    vi.unstubAllGlobals();
   });
 
   // Changed by U3: the page's first screen is now the folder list, and the
@@ -209,5 +215,10 @@ describe("App", () => {
     ).toBe(true);
     expect(screen.getByTestId("file-list").dataset.state).toBe("loading");
     expect(screen.queryByTestId("site-status-line")).toBeNull();
+    expect(globalThis.fetch).not.toBe(browsersFetch);
+  });
+
+  it("finds the browser's fetch put back after the test that replaced it", () => {
+    expect(globalThis.fetch).toBe(browsersFetch);
   });
 });

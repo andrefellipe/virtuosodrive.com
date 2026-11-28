@@ -5,12 +5,15 @@ import type { Page, Response } from "@playwright/test";
 import {
   ACCESS_COOKIE,
   accessPassword,
+  askServer,
   baseUrl,
   expectedEnvironment,
   expectedVersion,
   giveAccess,
   PASSWORD_PAGE_SCRIPT,
   PASSWORD_PAGE_STYLE,
+  putThePasswordIn,
+  whileThePasswordIsTyped,
 } from "./environment.ts";
 
 /** The server's folder route, which the page asks as it opens. */
@@ -123,7 +126,7 @@ test.describe("the thin slice", () => {
     await page.goto("/");
 
     await expectPageShown(page);
-    const answer = await context.request.get("/v1/site-information");
+    const answer = await askServer("/v1/site-information");
     expect(answer.status()).toBe(200);
     const status = (await answer.json()) as {
       version: string;
@@ -148,14 +151,17 @@ test.describe("the thin slice", () => {
     await expect(passwordInput(page)).toBeVisible();
     await expect(page.getByLabel("Access password")).toBeVisible();
 
-    await passwordInput(page).fill(accessPassword());
-    await passwordSubmit(page).click();
+    await whileThePasswordIsTyped(page, async () => {
+      await putThePasswordIn(passwordInput(page));
+      await passwordSubmit(page).click();
 
-    // U3: the page a person gets into is the folder list.
-    await expectPageShown(page);
-    // What was typed is nowhere in the address.
-    expect(new URL(page.url()).search).toBe("");
-    expect(page.url()).not.toContain(accessPassword());
+      // U3: the page a person gets into is the folder list.
+      await expectPageShown(page);
+    });
+    // What was typed is nowhere in the address. Asserted as yes or no, so
+    // that a failure's message does not quote the password.
+    expect(new URL(page.url()).search === "").toBe(true);
+    expect(page.url().includes(accessPassword())).toBe(false);
     // Neither the password page's script and style nor the page's own were blocked.
     expect(blocked).toEqual([]);
     const cookie = (await context.cookies()).find(
@@ -308,17 +314,20 @@ test.describe("the thin slice", () => {
     {
       tag: "@later-server",
     },
-    async ({ playwright }) => {
-      const stranger = await playwright.request.newContext({
-        baseURL: baseUrl(),
-      });
-      try {
-        const page = await stranger.get("/");
-        const siteInformation = await stranger.get("/v1/site-information");
-        const withWrongCookie = await stranger.get("/v1/site-information", {
+    async () => {
+      // Asked by the test itself, as a stranger: no access cookie.
+      const stranger = { access: "none" } as const;
+      {
+        const page = await askServer("/", stranger);
+        const siteInformation = await askServer(
+          "/v1/site-information",
+          stranger,
+        );
+        const withWrongCookie = await askServer("/v1/site-information", {
+          ...stranger,
           headers: { Cookie: "vd_access=NotThePassword" },
         });
-        const health = await stranger.get("/v1/health");
+        const health = await askServer("/v1/health", stranger);
 
         expect(page.status()).toBe(401);
         expect(await page.text()).toContain("Access password");
@@ -346,19 +355,19 @@ test.describe("the thin slice", () => {
           [PASSWORD_PAGE_STYLE, "text/css; charset=utf-8"],
         ] as const;
         for (const [path, contentType] of files) {
-          const file = await stranger.get(path);
+          const file = await askServer(path, stranger);
           expect(file.status()).toBe(200);
           expect(file.headers()["content-type"]).toBe(contentType);
           expect(file.headers()["cache-control"]).toBe("no-store");
           const text = await file.text();
           expect(text.length).toBeGreaterThan(0);
-          expect(text).not.toContain(accessPassword());
-          expect(text).not.toContain(fingerprint);
+          // Asserted as yes or no: a failure's message would otherwise
+          // quote the password, and the file that holds it.
+          expect(text.includes(accessPassword())).toBe(false);
+          expect(text.includes(fingerprint)).toBe(false);
         }
-        expect(html).not.toContain(accessPassword());
-        expect(html).not.toContain(fingerprint);
-      } finally {
-        await stranger.dispose();
+        expect(html.includes(accessPassword())).toBe(false);
+        expect(html.includes(fingerprint)).toBe(false);
       }
     },
   );
@@ -376,7 +385,7 @@ test.describe("the thin slice", () => {
       expect(entry?.headers()["cache-control"]).toBe("no-store");
 
       // A page address that names no file is given the same entry document.
-      const deepLink = await context.request.get("/folders/example");
+      const deepLink = await askServer("/folders/example");
       expect(deepLink.status()).toBe(200);
       expect(deepLink.headers()["cache-control"]).toBe("no-store");
 
@@ -387,14 +396,15 @@ test.describe("the thin slice", () => {
       expect(fingerprinted.length).toBeGreaterThanOrEqual(2);
       for (const path of fingerprinted) {
         expect(path).toMatch(/-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$/);
-        const file = await context.request.get(path);
+        const file = await askServer(path);
         expect(file.status()).toBe(200);
         const cacheControl = file.headers()["cache-control"] ?? "";
         expect(cacheControl).toContain("max-age=31536000");
         expect(cacheControl).toContain("immutable");
       }
 
-      const serverAnswer = await context.request.get("/v1/site-information");
+      const serverAnswer = await askServer("/v1/site-information");
+      expect(serverAnswer.status()).toBe(200);
       expect(serverAnswer.headers()["cache-control"]).toBe("no-store");
       expect(serverAnswer.headers()["x-request-id"]).toMatch(
         /^[A-Za-z0-9-]{1,64}$/,

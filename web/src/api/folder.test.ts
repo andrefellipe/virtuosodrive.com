@@ -132,6 +132,45 @@ describe("reading with a version held", () => {
     });
   });
 
+  it.each([
+    ["Accept", "text/html"],
+    ["accept", "text/html"],
+    ["ACCEPT", "text/html"],
+    ["X-Request-Id", "forged"],
+    ["x-request-id", "forged"],
+    ["X-REQUEST-ID", "forged"],
+    ["If-None-Match", '"forged.1"'],
+    ["if-none-match", '"forged.1"'],
+    ["IF-NONE-MATCH", '"forged.1"'],
+  ])(
+    "leaves out a call's own header named %s: it cannot replace the one every call sends, whatever its letter case",
+    async (name, value) => {
+      const { environment, sentHeaders } = setUp([ok(), ok()]);
+
+      // With a version held, and with none.
+      await readFromServer("/v1/other", parseFolder, environment, {
+        heldVersion: VERSION,
+        headers: { [name]: value, "X-More": "a" },
+      });
+      await readFromServer("/v1/other", parseFolder, environment, {
+        headers: { [name]: value, "X-More": "a" },
+      });
+
+      expect(sentHeaders(0)).toEqual({
+        Accept: "application/json",
+        "X-Request-Id": "page-1",
+        "If-None-Match": VERSION,
+        "X-More": "a",
+      });
+      // No version held: no version sent, not even the call's own.
+      expect(sentHeaders(1)).toEqual({
+        Accept: "application/json",
+        "X-Request-Id": "page-2",
+        "X-More": "a",
+      });
+    },
+  );
+
   it('reports "unchanged" as an outcome of its own: not a failure, and never tried again', async () => {
     const { environment, calls, pauses } = setUp([unchanged()]);
 

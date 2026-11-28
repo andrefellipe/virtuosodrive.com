@@ -33,6 +33,83 @@ Changes reach the branch `aws-migration` only through a pull request whose
 checks passed, merged by squash on GitHub. The pull request's title or
 description must name its Unit (for example `U1`).
 
+### The end-to-end tests
+
+They run in the pipeline after every deployment to test, in three browser
+engines at two widths, and can be run on your own machine against the test
+environment. The browsers are installed once with
+`npx playwright install chromium firefox webkit`. Signed in to AWS:
+
+`VD_BASE_URL=https://test.virtuoso.andrefellipelabs.com VD_ENVIRONMENT=test VD_ACCESS_PASSWORD="$(aws ssm get-parameter --name vd-test-access-password --with-decryption --query Parameter.Value --output text)" npm run e2e`
+
+Written this way the password is read inside the command: it is not shown,
+not kept in the shell's history and not an argument of any program. To run
+less, add for example `-- --project=chromium-320 -g "part of a test's title"`.
+
+**No trace is kept, and none may be.** Playwright can keep a trace of a
+test: a recording of every request with its headers. The access cookie's
+value is the access password, so a trace holds the password; the pipeline
+uploads the report of a failed run, and this repository is public. That is
+how the test environment's password came to be in two uploaded reports
+(procedure 5). `e2e/playwright.config.ts` therefore sets `trace: "off"`, a
+check of the repository fails if it says anything else, and the pipeline
+searches a report for the password before uploading it; if it is found the
+report is deleted, nothing is uploaded, and the job says so.
+
+**Looking into a failure without a trace.** A failed test leaves, in
+`test-results/` and in the report (`playwright-report/index.html`; in the
+pipeline, the artifact `playwright-report` of the failed run):
+
+- its error, with the lines of the test around it and what was expected and
+  received;
+- a picture of the page as the test left it (`test-failed-1.png`);
+- the page as text at that moment: every heading, row, button and field,
+  with its state (`error-context.md`, "Page snapshot");
+- in the report, the test's steps, each with its own error.
+
+No log of the network is written. But an error of Playwright's own request
+functions (`page.request`, `context.request`, `route.fetch`) carries a "Call
+log" that lists every header of the request that failed, the access cookie
+among them, and Playwright writes it into the report as that step's error
+before a test can catch it. So a test never makes a request of its own with
+those: it asks through `askServer` (`e2e/tests/environment.ts`), which uses
+the runtime's own `fetch` and throws a plain error with the password taken
+out. A check of the repository fails if a test does otherwise.
+
+If that is not enough, run that one test on your own machine with the
+command above, adding `-- --project=<engine>-<width> -g "<title>" --headed`
+to watch it, or `--debug` to step through it. Do not turn the trace on to
+look, not even for one run: what it writes holds the password.
+
+Both folders are written on your machine too, and Git ignores them. To be
+sure of what a run left before passing any of it on:
+
+`VD_ACCESS_PASSWORD="$(aws ssm get-parameter --name vd-test-access-password --with-decryption --query Parameter.Value --output text)" node scripts/src/report-secret.ts playwright-report test-results`
+
+It prints the names of the files that hold the password, never the
+password, and answers 0 only when none does. It looks for the value as it
+is, as it would stand in an address or in JSON, and in base64; in the names
+of files and folders as well as in what they hold; and it opens archives,
+the one inside the report's page included. With `--delete` it deletes the
+folders when it finds the value or cannot search, and only folders inside
+the directory it is run in.
+
+A test that must put the real password into the password page does it with
+`putThePasswordIn`, inside `whileThePasswordIsTyped`
+(`e2e/tests/environment.ts`): Playwright names a typing step with the text
+typed, and writes down a field's value when a test fails.
+
+In the pipeline, the step that runs the tests of the Release in production
+against the new server uses that Release's own configuration. A Release
+from before 2026-11-28 would keep traces; the step switches them off on the
+command line and writes no report. What a failed test of that step still
+writes stays in that Release's folder on the runner, which no step uploads.
+
+On a Mac, the three engines need the screen unlocked: while it is locked,
+WebKit is sent no mouse clicks, and every test that clicks in that engine
+waits until its time is up. (Seen on 2026-11-28; keyboard and touch tests
+passed meanwhile.)
+
 ## 1. Run the one-time setup
 
 Done once per AWS account, by the maintainer, with their own sign-in. It makes
@@ -460,6 +537,27 @@ The test environment's was replaced this way on 2026-11-26
 into the address, and so into the history of the browser it was typed in.
 Clearing that entry from the browser's history is worth doing, though the old
 password no longer opens anything.
+
+It was replaced again on 2026-11-28 (`access_password_version = 3`):
+
+- **What leaked.** The test environment's access password. Production's
+  was not affected: the end-to-end tests never run against production.
+- **Where.** In the artifact `playwright-report` of two failed runs of
+  `deliver`: 46024500352 (uploaded 2026-11-27, 15:27 UTC) and 46132421056
+  (uploaded 2026-11-28, 09:59 UTC). The end-to-end tests kept a trace of
+  each failed test, a trace records each request's headers, and the access
+  cookie's value is the password. All 54 trace files of the second
+  artifact held it. The runs' logs did not.
+- **Since when, and for whom.** From the first upload until the artifacts
+  were deleted on 2026-11-28, anyone signed in to GitHub could download
+  them: the repository is public. Whether anyone did is not known.
+- **What was done.** The two artifacts were deleted; the password was
+  replaced, so the leaked one opens nothing; traces were switched off; the
+  pipeline now searches a report for the password before uploading it, and
+  a check of the repository keeps traces off ("The end-to-end tests",
+  above).
+- **What the leaked password gave.** The test site while it was valid:
+  reading the sample folders. Nothing in AWS, and nothing of production.
 
 To replace the secret the edge adds for the server, do the same with
 `origin_secret_version`. Running copies of the server read the new value

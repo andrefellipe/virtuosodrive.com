@@ -67,6 +67,26 @@ export function rowNames(page: Page): Promise<string[]> {
   return page.getByTestId("file-row-name").allTextContents();
 }
 
+/**
+ * Where the first rows are: the top of each, in pixels from the top of the
+ * page (not of the window, so that scrolling is not taken for movement),
+ * to a tenth of a pixel.
+ */
+export function rowTops(page: Page, count: number): Promise<number[]> {
+  return rows(page).evaluateAll(
+    (elements, wanted) =>
+      elements
+        .slice(0, wanted)
+        .map(
+          (element) =>
+            Math.round(
+              (element.getBoundingClientRect().top + window.scrollY) * 10,
+            ) / 10,
+        ),
+    count,
+  );
+}
+
 export function selectedNames(page: Page): Promise<string[]> {
   return selectedRows(page).getByTestId("file-row-name").allTextContents();
 }

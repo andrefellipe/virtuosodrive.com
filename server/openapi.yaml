@@ -138,6 +138,11 @@ paths:
             ETag:
               schema:
                 type: string
+            Vary:
+              schema:
+                type: string
+                enum: [X-Accept-Gzip]
+              description: The same as on the full answer
             X-Request-Id:
               schema:
                 type: string

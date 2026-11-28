@@ -144,7 +144,13 @@ export function folderOperation(
       if (answer.kind === "unchanged") {
         return {
           status: 304,
-          headers: { etag: makeVersionTag(answer.folderId, answer.version) },
+          // The same `Vary` as the full answer it stands for: a 304 carries
+          // the headers the 200 would have carried that say how the answer
+          // may be reused.
+          headers: {
+            etag: makeVersionTag(answer.folderId, answer.version),
+            vary: ACCEPT_GZIP_HEADER_NAME,
+          },
           log: { folderId: answer.folderId, folderOutcome: "unchanged" },
         };
       }

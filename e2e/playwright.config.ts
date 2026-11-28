@@ -31,7 +31,21 @@ export default defineConfig({
   ],
   use: {
     baseURL: process.env.VD_BASE_URL,
-    trace: "retain-on-failure",
+    // No trace, ever. A trace records every request with its headers, and
+    // the access cookie's value is the environment's access password. The
+    // pipeline uploads the report of a failed run, and the repository is
+    // public: until 2026-11-28 each failed run left the test environment's
+    // password in a file anyone signed in to GitHub could download. A check
+    // of the repository fails if this is anything but "off"
+    // (scripts/src/repository-rules.ts), and the pipeline searches the
+    // report for the password before it uploads it
+    // (scripts/src/report-secret.ts). How to look into a failure without a
+    // trace: docs/operations.md, "The end-to-end tests".
+    trace: "off",
+    // A picture of the page as a failed test left it. It holds no request
+    // and no header, and a password field shows as dots. No video is made.
+    screenshot: "only-on-failure",
+    video: "off",
   },
   projects: ENGINES.flatMap((engine) =>
     WIDTHS.map((width) => ({

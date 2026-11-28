@@ -758,6 +758,100 @@ describe("the folder screen", () => {
       expect(names()).toHaveLength(5);
       expect(screen.getByTestId("action-rename").tagName).toBe("BUTTON");
     });
+
+    it("keeps each action's own place whatever is selected: an action that does not fit leaves its place empty, and no action changes place", async () => {
+      await openTop();
+      const bar = screen.getByTestId("action-bar");
+      // What each of the five places holds: the action's text, or "(empty)"
+      // with the text whose room is kept.
+      const places = () =>
+        [...bar.children].map((child) =>
+          child.tagName === "BUTTON"
+            ? child.textContent
+            : `(empty: ${child.textContent})`,
+        );
+      const rooms = () => screen.queryAllByTestId("action-room");
+
+      // Nothing selected: two actions; three places empty.
+      const nothing = [
+        "Upload",
+        "New Folder",
+        "(empty: Download)",
+        "(empty: Rename)",
+        "(empty: Delete)",
+      ];
+      expect(places()).toEqual(nothing);
+
+      // One folder: Rename's place is empty, and Delete is where it always is.
+      fireEvent.click(row("Calculus"));
+      expect(places()).toEqual([
+        "Upload",
+        "New Folder",
+        "Download",
+        "(empty: Rename)",
+        "Delete",
+      ]);
+
+      // One file: all five, and no empty place.
+      fireEvent.click(row("one.pdf"));
+      expect(places()).toEqual([
+        "Upload",
+        "New Folder",
+        "Download",
+        "Rename",
+        "Delete",
+      ]);
+      expect(rooms()).toHaveLength(0);
+
+      // Cleared: as at the start.
+      fireEvent.click(screen.getByTestId("status-line-clear"));
+      expect(places()).toEqual(nothing);
+    });
+
+    it("shows a long folder name and its count as two parts of the one status text, so that the name can be cut short and the count cannot", async () => {
+      const longName = "A folder with a very long name "
+        .repeat(9)
+        .slice(0, 255);
+      await openTop(answered(TOP, longName, TOP_ROWS));
+
+      // The sentence is whole for assistive technology.
+      expect(status()).toBe(`Folder ${longName}, 5 items.`);
+      expect(screen.getByTestId("status-line-name").textContent).toBe(
+        `Folder ${longName}`,
+      );
+      expect(screen.getByTestId("status-line-count").textContent).toBe(
+        ", 5 items.",
+      );
+      expect(screen.getByTestId("status-line").getAttribute("role")).toBe(
+        "status",
+      );
+
+      // Another text has no such parts.
+      fireEvent.click(row("one.pdf"));
+      expect(status()).toBe("1 item selected.");
+      expect(screen.queryByTestId("status-line-name")).toBeNull();
+      expect(screen.queryByTestId("status-line-count")).toBeNull();
+    });
+
+    it("makes an empty place no action: not a button, not reachable by the keyboard, not told to assistive technology, and nothing happens when it is pressed", async () => {
+      const server = await openTop();
+      const before = status();
+
+      expect(actions()).toEqual(["Upload", "New Folder"]);
+      expect(screen.queryByTestId("action-rename")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Rename" })).toBeNull();
+      for (const room of screen.getAllByTestId("action-room")) {
+        expect(room.tagName).toBe("SPAN");
+        expect(room.getAttribute("aria-hidden")).toBe("true");
+        expect(room.hasAttribute("tabindex")).toBe(false);
+        expect(room.hasAttribute("data-action")).toBe(false);
+        expect(room.querySelector("button, a, input, img")).toBeNull();
+        fireEvent.click(room);
+      }
+
+      expect(status()).toBe(before);
+      expect(server.calls).toHaveLength(1);
+    });
   });
 
   describe("refreshing the folder on screen (design W3)", () => {

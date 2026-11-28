@@ -10,8 +10,11 @@ import {
   findGoogleLibraries,
   findMissingLockFiles,
   findPlainJavaScript,
+  findPlaywrightRequests,
   findSampleStepProblems,
+  findTracing,
   findUnpinned,
+  findUnsearchedUploads,
 } from "./repository-rules.ts";
 import type { Finding, RepositoryFile } from "./repository-rules.ts";
 
@@ -19,7 +22,8 @@ import type { Finding, RepositoryFile } from "./repository-rules.ts";
  * Runs the repository checks over every file Git tracks or would track:
  * no Firebase or Google library, no new plain JavaScript source, no committed
  * dependency folder, no email-shaped text, the page's size limit, pinning,
- * and that the files generated from a data file are up to date.
+ * no trace kept by the end-to-end tests, and that the files generated from
+ * a data file are up to date.
  *
  * Usage: node scripts/src/repository-checks.ts
  */
@@ -90,6 +94,12 @@ export function checkRepository(root: string = ROOT): RepositoryReport {
     ...findUnpinned(files),
     ...findMissingLockFiles(paths, REQUIRED_LOCK_FILES),
     ...findSampleStepProblems(files),
+    // The end-to-end tests keep no trace: a trace holds the access password.
+    ...findTracing(files),
+    // A report is uploaded only after it was searched for the password, and
+    // a test's own request cannot put the access cookie into a failure.
+    ...findUnsearchedUploads(files),
+    ...findPlaywrightRequests(files),
     // The name rules' character lists: what is generated from the data file
     // must be what is in the repository (security design S23).
     ...findStaleNameCharacters((path) => {

@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
-import type { Page } from "@playwright/test";
-import { baseUrl, giveAccess } from "./environment.ts";
+import type { Page, Route } from "@playwright/test";
+import { askServer, giveAccess } from "./environment.ts";
 import {
   ACCEPTS_GZIP,
   breadcrumb,
@@ -112,15 +112,21 @@ test.describe("browsing", () => {
   test("the views of the list: loading, populated, empty, could not load and not found, each passing the accessibility scan", async ({
     page,
   }) => {
-    // Loading: the server's answer is held back.
+    // Loading: the server's answer is held back. Each request is handled
+    // once, here, by the function that holds it back; that function is
+    // taken away only after it has let the request go and the list is
+    // shown. (Taken away while it still held a request, the browser driver
+    // let the request go itself, and the function then tried to let it go a
+    // second time: "Route is already handled!".)
     let release: () => void = () => undefined;
     const held = new Promise<void>((resolve) => {
       release = resolve;
     });
-    await page.route(FOLDER_ROUTE, async (route) => {
+    const holdBack = async (route: Route): Promise<void> => {
       await held;
       await route.continue();
-    });
+    };
+    await page.route(FOLDER_ROUTE, holdBack);
     await page.goto("/");
     await expect(list(page)).toHaveAttribute("data-state", "loading");
     await expect(page.getByTestId("file-row-placeholder")).toHaveCount(3);
@@ -129,9 +135,9 @@ test.describe("browsing", () => {
 
     // Populated, with and without a selection.
     release();
-    await page.unroute(FOLDER_ROUTE);
     await expect(list(page)).toHaveAttribute("data-state", "populated");
     await expect(page.getByTestId("file-row-placeholder")).toHaveCount(0);
+    await page.unroute(FOLDER_ROUTE, holdBack);
     await expectNoAccessibilityViolations(page);
     await row(page, SAMPLES.twenty).click();
     await row(page, SAMPLES.empty).click({ modifiers: ["ControlOrMeta"] });
@@ -167,15 +173,22 @@ test.describe("browsing", () => {
     await expect(
       row(page, "unknown.bin").getByTestId("file-row-icon"),
     ).toHaveAttribute("data-icon", "default");
-    // Every icon really loaded, from the site's own address.
-    const broken = await page
-      .getByTestId("file-row-icon")
-      .evaluateAll(
-        (icons) =>
-          icons.filter((icon) => (icon as HTMLImageElement).naturalWidth === 0)
-            .length,
-      );
-    expect(broken).toBe(0);
+    // Every icon really loaded, from the site's own address. Asked until it
+    // is so, within the usual wait: the rows are on the page a moment
+    // before their pictures have arrived (seen once, in one engine, as
+    // eight icons not yet loaded).
+    await expect
+      .poll(() =>
+        page
+          .getByTestId("file-row-icon")
+          .evaluateAll(
+            (icons) =>
+              icons.filter(
+                (icon) => (icon as HTMLImageElement).naturalWidth === 0,
+              ).length,
+          ),
+      )
+      .toBe(0);
     await expectNoAccessibilityViolations(page);
 
     // Empty.
@@ -208,16 +221,25 @@ test.describe("browsing", () => {
     await expect(list(page)).toHaveAttribute("data-state", "empty");
 
     // Not found: an identifier that does not exist. No retry.
-    let asked = 0;
-    await page.route(FOLDER_ROUTE, (route) => {
-      asked += 1;
-      return route.continue();
+    // What the server answered to each request for the folder, in order. A
+    // request the environment's request limit refused (429) was never
+    // answered by the server, and the page rightly asks again after it; it
+    // is left out of the count, and nothing else is.
+    const answers: number[] = [];
+    page.on("response", (response) => {
+      if (
+        new URL(response.url()).pathname === `/v1/folders/${NO_SUCH_FOLDER}` &&
+        response.status() !== 429
+      ) {
+        answers.push(response.status());
+      }
     });
     await page.goto(`/folders/${NO_SUCH_FOLDER}`);
     await expect(page.getByTestId("file-list-not-found")).toContainText(
       "This folder does not exist or was deleted.",
     );
-    expect(asked).toBe(1);
+    // Answered "not found" once, and not asked again after that.
+    expect(answers).toEqual([404]);
     await expectNoAccessibilityViolations(page);
     await page.getByTestId("file-list-open-top").click();
     await expectListShown(page);
@@ -329,10 +351,12 @@ test.describe("browsing", () => {
       `Folder ${SAMPLES.deletedThings}, 1 item.`,
     );
     // Nothing in the answer tells of what is hidden.
-    const answer = await page.request.get(
+    const answer = await askServer(
       `/v1/folders/${new URL(page.url()).pathname.split("/").at(-1)}`,
       { headers: ACCEPTS_GZIP },
     );
+    // The folder's own answer, and not a refusal that says nothing at all.
+    expect(answer.status()).toBe(200);
     expect(await answer.text()).not.toMatch(/Deleted f|deleted|position/);
 
     await page.goto(`/folders/${NO_SUCH_FOLDER}`);
@@ -342,23 +366,15 @@ test.describe("browsing", () => {
   test(
     "no session: a folder is read with no session, and every answer is marked not to be stored",
     { tag: "@later-server" },
-    async ({ playwright, context }) => {
+    async () => {
       // The access password is what lets a device in while the environments
       // are private. It is no session: there is no sign-in in this Unit, and
-      // reading must never come to need one (binding on Unit U2).
-      const cookies = await context.cookies(baseUrl());
-      const reader = await playwright.request.newContext({
-        baseURL: baseUrl(),
-        extraHTTPHeaders: {
-          // Asked as the page asks.
-          ...ACCEPTS_GZIP,
-          Cookie: cookies
-            .map((cookie) => `${cookie.name}=${cookie.value}`)
-            .join("; "),
-        },
-      });
-      try {
-        const top = await reader.get("/v1/folders/root");
+      // reading must never come to need one (binding on Unit U2). So these
+      // requests carry the access cookie and nothing else of a browser's:
+      // they are made by the test itself, asking as the page asks.
+      const asThePage = { headers: { ...ACCEPTS_GZIP } };
+      {
+        const top = await askServer("/v1/folders/root", asThePage);
         expect(top.status()).toBe(200);
         expect(top.headers()["cache-control"]).toBe("no-store");
         const body = (await top.json()) as {
@@ -374,21 +390,25 @@ test.describe("browsing", () => {
         // Asked again with the version received: unchanged, and not stored.
         const version = top.headers().etag;
         expect(version).toBeTruthy();
-        const again = await reader.get("/v1/folders/root", {
-          headers: { "If-None-Match": version ?? "" },
+        const again = await askServer("/v1/folders/root", {
+          headers: { ...ACCEPTS_GZIP, "If-None-Match": version ?? "" },
         });
         expect(again.status()).toBe(304);
         expect(again.headers()["cache-control"]).toBe("no-store");
 
         // Not found, for an unknown and for a malformed identifier alike.
-        const unknown = await reader.get(`/v1/folders/${NO_SUCH_FOLDER}`);
-        const malformed = await reader.get("/v1/folders/not-an-identifier");
+        const unknown = await askServer(
+          `/v1/folders/${NO_SUCH_FOLDER}`,
+          asThePage,
+        );
+        const malformed = await askServer(
+          "/v1/folders/not-an-identifier",
+          asThePage,
+        );
         expect(unknown.status()).toBe(404);
         expect(malformed.status()).toBe(404);
         expect(await malformed.json()).toEqual(await unknown.json());
         expect(unknown.headers()["cache-control"]).toBe("no-store");
-      } finally {
-        await reader.dispose();
       }
     },
   );
